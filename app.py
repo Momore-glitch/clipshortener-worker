@@ -2103,4 +2103,3 @@ def download_caption(job_id: str, name: str) -> FileResponse:
     path = JOBS_ROOT / job_id / name
     if not path.is_file(): raise HTTPException(404, "Caption sidecar not found.")
     return FileResponse(path, media_type="text/vtt", filename=path.name, headers={"Content-Disposition": f'attachment; filename="{path.name}"'})
-
