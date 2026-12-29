@@ -2115,7 +2115,7 @@ def create_clips(job_id, source, clip_length, export_format, start, end, caption
             "-i", str(source), "-t", f"{total_duration:.3f}",
             "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
             "-avoid_negative_ts", "make_zero",
-            "-f", "segment", "-segment_time", f"{clip_length:.6f}",
+            "-f", "segment", "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart", "-segment_time", f"{clip_length:.6f}",
             "-segment_time_delta", "0.02", "-break_non_keyframes", "1",
             "-reset_timestamps", "1", str(pattern),
         ]
@@ -2192,7 +2192,7 @@ def create_clips(job_id, source, clip_length, export_format, start, end, caption
                 # Audio does not need to be re-encoded for captions/cropping.
                 # AAC keeps the generated MP4 broadly compatible.
                 *( ["-c:a", "copy"] if str(info.get("audio_codec", "")).lower() == "aac" else ["-c:a", "aac", "-b:a", "128k"] ),
-                "-f", "segment", "-segment_time", f"{clip_length:.6f}",
+                "-f", "segment", "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart", "-segment_time", f"{clip_length:.6f}",
                 "-segment_time_delta", "0.02", "-reset_timestamps", "1",
             ]
             if filters:
@@ -2291,6 +2291,7 @@ def create_clips(job_id, source, clip_length, export_format, start, end, caption
             single_cmd += ["-tune", FFMPEG_TUNE]
         if FFMPEG_X264_PARAMS:
             single_cmd += ["-x264-params", FFMPEG_X264_PARAMS]
+        single_cmd += ["-movflags", "+faststart"]
         single_cmd += [str(output)]
         run_ffmpeg_progress(single_cmd, job_id, total_duration, 20, 72, max(900, int(total_duration * 6)))
         if not output.is_file() or output.stat().st_size <= 0:
@@ -2324,7 +2325,7 @@ def create_clips(job_id, source, clip_length, export_format, start, end, caption
         "-filter_complex_threads", str(FFMPEG_FILTER_THREADS),
         *(gop_args if gop_args else ["-force_key_frames", force_expr]),
         *( ["-c:a", "copy"] if str(info.get("audio_codec", "")).lower() == "aac" else ["-c:a", "aac", "-b:a", "128k"] ),
-        "-f", "segment", "-segment_time", f"{clip_length:.6f}",
+        "-f", "segment", "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart", "-segment_time", f"{clip_length:.6f}",
         "-segment_time_delta", "0.02", "-reset_timestamps", "1",
     ]
     if filters:

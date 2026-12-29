@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -29,6 +30,9 @@ UPLOAD_BLOCK_SIZE = 16 * 1024 * 1024
 SOURCE_RANGE_SIZE = 64 * 1024 * 1024
 SOURCE_RANGE_ATTEMPTS = 5
 SOURCE_RANGE_RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+SOURCE_RANGE_CONCURRENCY = max(1, min(4, int(os.getenv("CLIPSHORTENER_SOURCE_RANGE_CONCURRENCY", "3"))))
+SOURCE_STREAM_BLOCK_SIZE = 8 * 1024 * 1024
+OUTPUT_UPLOAD_CONCURRENCY = max(1, min(6, int(os.getenv("CLIPSHORTENER_OUTPUT_UPLOAD_CONCURRENCY", "4"))))
 
 
 def auth():
@@ -133,13 +137,12 @@ def status(state, progress=None, message=None, clips=None):
 
 
 def download_source():
-    """Download the private source through Cloudflare using verified byte ranges.
+    """Download the private source using verified, bounded parallel byte ranges.
 
-    A single multi-gigabyte HTTP response proved vulnerable to mid-stream
-    connection resets. The Cloudflare Worker already forwards Range requests
-    to B2 and streams each response, so use bounded range requests with
-    per-range retries. Failed ranges are discarded and retried without losing
-    previously completed ranges during this processor run.
+    Each request writes to a disjoint region of a pre-sized temporary file using
+    its own file handle. A failed range is overwritten from its start on retry;
+    other completed ranges remain intact. Parallelism is deliberately capped so
+    one large job cannot open an unbounded number of storage connections.
     """
     url = f"{CONTROL_URL}/api/jobs/{quote(JOB_ID, safe='')}/source"
     headers = {
@@ -168,155 +171,196 @@ def download_source():
     if expected_size <= 0:
         raise RuntimeError("The source payload did not contain a valid video size.")
 
+    ranges = [
+        (offset, min(offset + SOURCE_RANGE_SIZE, expected_size) - 1)
+        for offset in range(0, expected_size, SOURCE_RANGE_SIZE)
+    ]
+    if not ranges:
+        raise RuntimeError("The source payload did not contain any downloadable ranges.")
+
+    # Use a small thread-local requests connection pool so each download
+    # worker can reuse its keep-alive connection across multiple ranges.
+    session_local = threading.local()
+
+    def get_session():
+        session = getattr(session_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update({"User-Agent": "MicMoment-Processor/5.0"})
+            session_local.session = session
+        return session
+
+    def download_range(offset: int, end: int) -> tuple[int, float]:
+        expected_range_bytes = end - offset + 1
+        range_headers = {
+            **headers,
+            "Range": f"bytes={offset}-{end}",
+        }
+        range_started = time.monotonic()
+        last_error = None
+
+        for attempt in range(1, SOURCE_RANGE_ATTEMPTS + 1):
+            received = 0
+            try:
+                with get_session().get(
+                    url,
+                    headers=range_headers,
+                    stream=True,
+                    timeout=(30, 180),
+                ) as response:
+                    if response.status_code != 206:
+                        # Never read a 200 response body here: it could be the
+                        # entire multi-gigabyte source if Range was ignored.
+                        if response.status_code in SOURCE_RANGE_RETRYABLE_STATUSES:
+                            raise requests.HTTPError(
+                                f"Retryable source range HTTP {response.status_code}",
+                                response=response,
+                            )
+                        raise RuntimeError(
+                            f"Cloudflare source range {offset}-{end} expected HTTP 206 "
+                            f"but received HTTP {response.status_code}."
+                        )
+
+                    expected_content_range = f"bytes {offset}-{end}/{expected_size}"
+                    content_range = response.headers.get("Content-Range", "").strip()
+                    if content_range != expected_content_range:
+                        raise RuntimeError(
+                            "Cloudflare returned an incorrect Content-Range: "
+                            f"expected={expected_content_range!r} "
+                            f"received={content_range!r}"
+                        )
+
+                    declared_length = response.headers.get("Content-Length")
+                    if declared_length:
+                        try:
+                            declared_length = int(declared_length)
+                        except ValueError as exc:
+                            raise RuntimeError(
+                                "Cloudflare source range returned an invalid "
+                                f"Content-Length: {declared_length!r}"
+                            ) from exc
+                        if declared_length != expected_range_bytes:
+                            raise RuntimeError(
+                                "Cloudflare source range length mismatch: "
+                                f"expected={expected_range_bytes} "
+                                f"declared={declared_length}"
+                            )
+
+                    # Important: each worker owns its own descriptor. Do not
+                    # share a seekable file object between download threads.
+                    with temp.open("r+b") as output:
+                        output.seek(offset)
+                        for block in response.iter_content(
+                            chunk_size=SOURCE_STREAM_BLOCK_SIZE
+                        ):
+                            if not block:
+                                continue
+                            received += len(block)
+                            if received > expected_range_bytes:
+                                raise RuntimeError(
+                                    f"Cloudflare sent too many bytes for range {offset}-{end}."
+                                )
+                            output.write(block)
+                        output.flush()
+
+                if received != expected_range_bytes:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        "Incomplete source range: "
+                        f"expected={expected_range_bytes} received={received}"
+                    )
+
+                elapsed = time.monotonic() - range_started
+                print(
+                    f"SOURCE_RANGE_OK start={offset} end={end} bytes={received} "
+                    f"seconds={elapsed:.2f}",
+                    flush=True,
+                )
+                return received, elapsed
+
+            except requests.RequestException as exc:
+                last_error = exc
+            except RuntimeError as exc:
+                last_error = exc
+                if "Retryable source range HTTP" not in str(exc):
+                    raise
+
+            if attempt < SOURCE_RANGE_ATTEMPTS:
+                delay = min(2 ** (attempt - 1), 16)
+                print(
+                    f"SOURCE_RANGE_RETRY range={offset}-{end} "
+                    f"attempt={attempt}/{SOURCE_RANGE_ATTEMPTS} "
+                    f"retry_in={delay}s error={str(last_error)[:300]}",
+                    flush=True,
+                )
+                time.sleep(delay)
+
+        raise RuntimeError(
+            f"Source range {offset}-{end} failed after "
+            f"{SOURCE_RANGE_ATTEMPTS} attempts: {last_error}"
+        ) from last_error
+
     temp.unlink(missing_ok=True)
     started_at = time.monotonic()
     completed_bytes = 0
     last_status_bucket = 0
+    max_workers = min(SOURCE_RANGE_CONCURRENCY, len(ranges))
 
     try:
-        with temp.open("w+b") as out:
-            offset = 0
-            while offset < expected_size:
-                end = min(offset + SOURCE_RANGE_SIZE, expected_size) - 1
-                expected_range_bytes = end - offset + 1
-                last_error = None
-                range_started = time.monotonic()
+        # Pre-size the temporary file. The independent workers then write
+        # disjoint byte ranges without racing on a shared file cursor.
+        with temp.open("w+b") as output:
+            output.truncate(expected_size)
 
-                for attempt in range(1, SOURCE_RANGE_ATTEMPTS + 1):
-                    received_this_attempt = 0
-                    try:
-                        range_headers = {
-                            **headers,
-                            "Range": f"bytes={offset}-{end}",
-                        }
+        print(
+            f"SOURCE_RANGE_PLAN bytes={expected_size} ranges={len(ranges)} "
+            f"range_size={SOURCE_RANGE_SIZE} concurrency={max_workers}",
+            flush=True,
+        )
 
-                        with requests.get(
-                            url,
-                            headers=range_headers,
-                            stream=True,
-                            timeout=(30, 180),
-                        ) as response:
-                            if response.status_code != 206:
-                                # Do not read response.text here: if a proxy
-                                # ignores Range and returns HTTP 200, the body
-                                # could be the entire multi-gigabyte source.
-                                if response.status_code in SOURCE_RANGE_RETRYABLE_STATUSES:
-                                    raise requests.HTTPError(
-                                        f"Retryable source range HTTP "
-                                        f"{response.status_code}",
-                                        response=response,
-                                    )
-
-                                raise RuntimeError(
-                                    f"Cloudflare source range request expected HTTP 206 "
-                                    f"but received HTTP {response.status_code}."
-                                )
-
-                            content_range = response.headers.get("Content-Range", "")
-                            expected_content_range = (
-                                f"bytes {offset}-{end}/{expected_size}"
-                            )
-                            if content_range.strip() != expected_content_range:
-                                raise RuntimeError(
-                                    "Cloudflare returned an incorrect Content-Range: "
-                                    f"expected={expected_content_range!r} "
-                                    f"received={content_range!r}"
-                                )
-
-                            declared_length = response.headers.get("Content-Length")
-                            if declared_length:
-                                try:
-                                    declared_length = int(declared_length)
-                                except ValueError as exc:
-                                    raise RuntimeError(
-                                        "Cloudflare source range returned an invalid "
-                                        f"Content-Length: {declared_length!r}"
-                                    ) from exc
-                                if declared_length != expected_range_bytes:
-                                    raise RuntimeError(
-                                        "Cloudflare source range length mismatch: "
-                                        f"expected={expected_range_bytes} "
-                                        f"declared={declared_length}"
-                                    )
-
-                            out.seek(offset)
-                            for block in response.iter_content(
-                                chunk_size=UPLOAD_BLOCK_SIZE
-                            ):
-                                if not block:
-                                    continue
-                                received_this_attempt += len(block)
-                                if received_this_attempt > expected_range_bytes:
-                                    raise RuntimeError(
-                                        "Cloudflare sent more bytes than requested "
-                                        f"for range {offset}-{end}."
-                                    )
-                                out.write(block)
-
-                        if received_this_attempt != expected_range_bytes:
-                            raise requests.exceptions.ChunkedEncodingError(
-                                "Incomplete source range: "
-                                f"expected={expected_range_bytes} "
-                                f"received={received_this_attempt}"
-                            )
-
-                        last_error = None
-                        break
-
-                    except requests.RequestException as exc:
-                        last_error = exc
-                    except RuntimeError as exc:
-                        # Retry only explicitly transient HTTP responses. A
-                        # malformed Content-Range or other permanent response
-                        # must fail clearly rather than risk corrupting a file.
-                        last_error = exc
-                        if "Retryable source range HTTP" not in str(exc):
-                            raise
-
-                    # Discard partial bytes from this attempt before retrying.
-                    out.seek(offset)
-                    out.truncate(offset)
-
-                    if attempt < SOURCE_RANGE_ATTEMPTS:
-                        delay = min(2 ** (attempt - 1), 16)
-                        print(
-                            f"SOURCE_RANGE_RETRY range={offset}-{end} "
-                            f"attempt={attempt}/{SOURCE_RANGE_ATTEMPTS} "
-                            f"retry_in={delay}s error={str(last_error)[:300]}",
-                            flush=True,
-                        )
-                        time.sleep(delay)
-
-                if last_error is not None:
-                    raise RuntimeError(
-                        f"Source range {offset}-{end} failed after "
-                        f"{SOURCE_RANGE_ATTEMPTS} attempts: {last_error}"
-                    ) from last_error
-
-                completed_bytes += expected_range_bytes
-                range_seconds = time.monotonic() - range_started
-                percent = completed_bytes * 100.0 / expected_size
-                print(
-                    f"SOURCE_RANGE_OK start={offset} end={end} "
-                    f"bytes={expected_range_bytes} seconds={range_seconds:.2f} "
-                    f"progress={percent:.1f}%",
-                    flush=True,
-                )
-
-                status_bucket = completed_bytes // (512 * 1024 * 1024)
-                if status_bucket > last_status_bucket:
-                    last_status_bucket = status_bucket
-                    status(
-                        "processing",
-                        5,
-                        f"Downloading source through Cloudflare... "
-                        f"{completed_bytes * 100 // expected_size}%",
+        with ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="source-range",
+        ) as pool:
+            futures = {
+                pool.submit(download_range, offset, end): (offset, end)
+                for offset, end in ranges
+            }
+            try:
+                for future in as_completed(futures):
+                    offset, end = futures[future]
+                    received, elapsed = future.result()
+                    completed_bytes += received
+                    percent = completed_bytes * 100.0 / expected_size
+                    print(
+                        f"SOURCE_RANGE_PROGRESS completed={completed_bytes} "
+                        f"total={expected_size} progress={percent:.1f}% "
+                        f"last_range={offset}-{end} last_seconds={elapsed:.2f}",
+                        flush=True,
                     )
 
-                offset = end + 1
+                    status_bucket = completed_bytes // (512 * 1024 * 1024)
+                    if status_bucket > last_status_bucket:
+                        last_status_bucket = status_bucket
+                        status(
+                            "processing",
+                            5,
+                            f"Downloading source through Cloudflare... "
+                            f"{int(percent)}%",
+                        )
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                raise
 
-            out.flush()
-            os.fsync(out.fileno())
+        if completed_bytes != expected_size:
+            raise RuntimeError(
+                f"Parallel source download size mismatch: "
+                f"expected={expected_size} completed={completed_bytes}"
+            )
+
+        with temp.open("r+b") as output:
+            output.flush()
+            os.fsync(output.fileno())
 
         actual_size = temp.stat().st_size
         if actual_size != expected_size:
@@ -328,8 +372,8 @@ def download_source():
         temp.replace(SOURCE)
         print(
             f"SOURCE_PROXY_DOWNLOAD_OK bytes={actual_size} "
-            f"expected_bytes={expected_size} "
-            f"range_size={SOURCE_RANGE_SIZE} "
+            f"expected_bytes={expected_size} range_size={SOURCE_RANGE_SIZE} "
+            f"concurrency={max_workers} "
             f"seconds={time.monotonic() - started_at:.2f}",
             flush=True,
         )
@@ -346,6 +390,17 @@ def b2_upload_file(path: Path, key: str, content_type: str):
 
     upload_started = time.monotonic()
 
+    # Hash the file once. The previous retry loop recalculated the checksum
+    # after every transient B2 error, needlessly rereading large output files.
+    digest = hashlib.sha1()
+    with path.open("rb") as source:
+        for block in iter(
+            lambda: source.read(UPLOAD_BLOCK_SIZE),
+            b"",
+        ):
+            digest.update(block)
+    expected_sha1 = digest.hexdigest().lower()
+
     for attempt in range(1, 5):
         token, api_url, _, bucket_id = auth()
         upload_info_response = requests.get(
@@ -358,15 +413,6 @@ def b2_upload_file(path: Path, key: str, content_type: str):
             continue
         upload_info_response.raise_for_status()
         info = upload_info_response.json()
-
-        digest = hashlib.sha1()
-        with path.open("rb") as source:
-            for block in iter(
-                lambda: source.read(UPLOAD_BLOCK_SIZE),
-                b"",
-            ):
-                digest.update(block)
-        expected_sha1 = digest.hexdigest().lower()
 
         try:
             with path.open("rb") as source:
@@ -438,6 +484,7 @@ def upload_one(path: Path, job_dir: Path):
         "duration": round(float(info["duration"]), 2),
         "size": path.stat().st_size,
         "url": f"{CONTROL_URL}/api/jobs/{JOB_ID}/download/{path.name}",
+        "preview_url": f"{CONTROL_URL}/api/jobs/{JOB_ID}/preview/{path.name}",
         "vtt": (
             f"{CONTROL_URL}/api/jobs/{JOB_ID}/captions/{vtt_path.name}"
             if vtt_path.is_file()
@@ -458,10 +505,6 @@ def upload_outputs():
     if not clips:
         raise RuntimeError("No clips were available for output upload.")
 
-    results = []
-    clip_workers = min(4, max(1, len(clips)))
-    vtt_workers = min(4, len(vtts))
-
     def upload_vtt(path: Path):
         b2_upload_file(
             path,
@@ -469,30 +512,35 @@ def upload_outputs():
             "text/vtt; charset=utf-8",
         )
 
-    # Upload videos and caption files concurrently.
+    # Use one bounded pool for MP4s and caption sidecars. The old code could
+    # open four clip uploads plus four caption uploads per job; across several
+    # simultaneous jobs this multiplied into dozens of storage connections.
+    tasks = [("clip", path) for path in clips]
+    tasks.extend(("caption", path) for path in vtts)
+    output_workers = min(OUTPUT_UPLOAD_CONCURRENCY, len(tasks))
+    results = []
+
     with ThreadPoolExecutor(
-        max_workers=max(1, clip_workers + vtt_workers)
+        max_workers=max(1, output_workers),
+        thread_name_prefix="output-upload",
     ) as pool:
-        clip_futures = [
-            pool.submit(upload_one, path, job_dir)
-            for path in clips
-        ]
-
-        vtt_futures = [
-            pool.submit(upload_vtt, path)
-            for path in vtts
-        ]
-
-        for future in as_completed(clip_futures):
-            results.append(future.result())
-
-        for future in as_completed(vtt_futures):
-            future.result()
+        futures = {
+            (
+                pool.submit(upload_one, path, job_dir)
+                if kind == "clip"
+                else pool.submit(upload_vtt, path)
+            ): (kind, path)
+            for kind, path in tasks
+        }
+        for future in as_completed(futures):
+            kind, path = futures[future]
+            value = future.result()
+            if kind == "clip":
+                results.append(value)
 
     print(
-        f"OUTPUT_UPLOAD_CONCURRENCY clips={len(clips)} "
-        f"clip_workers={clip_workers} "
-        f"captions={len(vtts)} caption_workers={vtt_workers}",
+        f"OUTPUT_UPLOAD_CONCURRENCY clips={len(clips)} captions={len(vtts)} "
+        f"workers={output_workers}",
         flush=True,
     )
 
