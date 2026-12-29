@@ -1,0 +1,208 @@
+name: Import MicMoment processor patch v2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - processor-patch-kit-v2.zip
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: micmoment-processor-patch-import-v2
+  cancel-in-progress: false
+
+jobs:
+  validate-and-propose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify and safely extract the uploaded patch package
+        id: extract
+        env:
+          EXPECTED_SHA256: ab88c478c971b32048a93ec9c455e106d963ded3ac4c42f61ef056d45dc491a3
+        run: |
+          set -euo pipefail
+          test -f processor-patch-kit-v2.zip
+          printf '%s  %s\n' "$EXPECTED_SHA256" "processor-patch-kit-v2.zip" | sha256sum --check -
+
+          python - <<'PY'
+          import os
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path("processor-patch-kit-v2.zip")
+          root_name = "MICMOMENT_PROCESSOR_PATCH_KIT_2026-12-28_V2"
+          expected = {
+              f"{root_name}/BASELINE.txt",
+              f"{root_name}/README.md",
+              f"{root_name}/SHA256SUMS.txt",
+              f"{root_name}/processor-patch/apply_processor_patch.py",
+              f"{root_name}/verification/test_patch_application.py",
+              f"{root_name}/verification/test_parallel_source_download.py",
+              f"{root_name}/verification/test_output_upload_concurrency.py",
+          }
+          target = Path(os.environ["RUNNER_TEMP"]) / "micmoment-processor-patch-v2"
+          target.mkdir(parents=True, exist_ok=True)
+
+          with zipfile.ZipFile(archive) as bundle:
+              files = [item for item in bundle.infolist() if not item.is_dir()]
+              actual = {item.filename for item in files}
+              if actual != expected:
+                  raise SystemExit(
+                      "Patch package contents do not match the approved manifest. "
+                      f"Missing={sorted(expected - actual)} "
+                      f"Unexpected={sorted(actual - expected)}"
+                  )
+
+              for item in bundle.infolist():
+                  name = PurePosixPath(item.filename)
+                  mode = item.external_attr >> 16
+                  if name.is_absolute() or ".." in name.parts:
+                      raise SystemExit(f"Unsafe ZIP path: {item.filename}")
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic links are not allowed: {item.filename}")
+
+              bundle.extractall(target)
+
+          kit = target / root_name
+          if not (kit / "processor-patch" / "apply_processor_patch.py").is_file():
+              raise SystemExit("Patch installer is missing after extraction.")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"kit_dir={kit}\n")
+          print("PATCH_ARCHIVE_MANIFEST=PASS")
+          print("PATCH_ARCHIVE_PATH_CHECK=PASS")
+          PY
+
+      - name: Verify package checksums and exact source baseline
+        env:
+          KIT_DIR: ${{ steps.extract.outputs.kit_dir }}
+        run: |
+          set -euo pipefail
+          cd "$KIT_DIR"
+          sha256sum --check SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+
+          python - <<'PY'
+          import subprocess
+
+          expected = {
+              "app.py": "d9d40d9ebf11e7290a5a3e22656f5304fee0d15e",
+              "process_job.py": "c9d877f4461799ec6674ce21edf6fa99028c603e",
+          }
+          for path, wanted in expected.items():
+              actual = subprocess.check_output(
+                  ["git", "rev-parse", f"HEAD:{path}"], text=True
+              ).strip()
+              if actual != wanted:
+                  raise SystemExit(
+                      f"Baseline mismatch for {path}: expected {wanted}, found {actual}. "
+                      "No source files have been changed."
+                  )
+              print(f"BASELINE_OK {path} {actual}")
+          PY
+
+      - name: Apply the guarded two-file patch
+        env:
+          KIT_DIR: ${{ steps.extract.outputs.kit_dir }}
+        run: |
+          set -euo pipefail
+          python "$KIT_DIR/processor-patch/apply_processor_patch.py" .
+
+      - name: Compile and run regression tests
+        env:
+          KIT_DIR: ${{ steps.extract.outputs.kit_dir }}
+        run: |
+          set -euo pipefail
+          python -m py_compile app.py process_job.py
+          python "$KIT_DIR/verification/test_patch_application.py"
+          python "$KIT_DIR/verification/test_parallel_source_download.py"
+          python "$KIT_DIR/verification/test_output_upload_concurrency.py"
+          echo "PROCESSOR_PATCH_TESTS=PASS" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare a clean review branch
+        id: branch
+        run: |
+          set -euo pipefail
+          rm -f app.py.bak-* process_job.py.bak-*
+          git diff --check -- app.py process_job.py
+
+          python - <<'PY'
+          import subprocess
+
+          expected = {"app.py", "process_job.py"}
+          changed = set(subprocess.check_output(
+              ["git", "diff", "--name-only"], text=True
+          ).splitlines())
+          if changed != expected:
+              raise SystemExit(
+                  f"Unexpected patch scope. Expected={sorted(expected)} "
+                  f"Found={sorted(changed)}"
+              )
+          print("PATCH_SCOPE=PASS")
+          print("PROCESS_WORKFLOW_FILE=UNCHANGED")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="automation/micmoment-processor-patch-v2-${GITHUB_RUN_ID}"
+          git switch -c "$BRANCH"
+          git add app.py process_job.py
+          git rm --quiet -- processor-patch-kit-v2.zip processor-patch-kit.zip
+          git diff --cached --check
+          git commit -m "Improve processor parallelism and preview reliability"
+          git push --set-upstream origin "$BRANCH"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Open a review pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.branch }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/pr-body.md" <<'EOF'
+          ## MicMoment processor reliability update
+
+          This proposal was generated by the repository's web-only v2 patch importer.
+
+          ### Changes
+          - Concurrent, validated source byte-range downloads with retries.
+          - A single bounded pool for video and caption uploads.
+          - One SHA-1 calculation per output instead of recalculating on every retry.
+          - An explicit preview URL in completed clip metadata.
+          - MP4 fast-start settings for segmented and single-file exports.
+
+          ### Automated checks
+          - Exact source baseline and package checksums verified.
+          - Python compilation passed.
+          - Patch application, simulated range retry/concurrency, and bounded upload tests passed.
+          - Existing `.github/workflows/process.yml` was left unchanged.
+
+          ### Not covered
+          These checks do not exercise live Backblaze B2, Cloudflare production routes, real-browser playback, or measured production throughput. Review the diff before merging.
+          EOF
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BRANCH" \
+            --title "Improve processor parallelism and preview reliability (v2)" \
+            --body-file "$RUNNER_TEMP/pr-body.md"
+
+          echo "A tested review pull request has been opened." >> "$GITHUB_STEP_SUMMARY"
