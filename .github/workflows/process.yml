@@ -68,35 +68,21 @@ jobs:
             requirements-worker.txt
             requirements-processor.txt
 
-      - name: Install FFmpeg and FFprobe
+      - name: Set up FFmpeg and FFprobe
         id: install_ffmpeg
-        timeout-minutes: 15
-        env:
-          DEBIAN_FRONTEND: noninteractive
+        timeout-minutes: 8
+        uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3
+        with:
+          version: "6.1"
+
+      - name: Verify FFmpeg and FFprobe
+        id: verify_ffmpeg
         run: |
           set -euo pipefail
-
-          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
-            echo "FFmpeg and FFprobe are already present on this runner."
-          else
-            echo "FFmpeg is missing; refreshing apt metadata with retry and longer network timeouts."
-            sudo apt-get -o Acquire::ForceIPv4=true \
-              -o Acquire::Retries=5 \
-              -o Acquire::http::Timeout=60 \
-              -o Acquire::https::Timeout=60 \
-              update
-            sudo apt-get -o Acquire::ForceIPv4=true \
-              -o Acquire::Retries=5 \
-              -o Acquire::http::Timeout=60 \
-              -o Acquire::https::Timeout=60 \
-              install -y --no-install-recommends ffmpeg
-          fi
-
           command -v ffmpeg
           command -v ffprobe
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
-
       - name: Install Python dependencies
         id: install_python
         timeout-minutes: 10
@@ -187,7 +173,7 @@ jobs:
         run: python process_job.py
 
       - name: Report setup failure to ClipShortener
-        if: ${{ failure() && github.event_name == 'repository_dispatch' && (steps.install_ffmpeg.outcome == 'failure' || steps.install_python.outcome == 'failure') }}
+        if: ${{ failure() && github.event_name == 'repository_dispatch' && (steps.install_ffmpeg.outcome == 'failure' || steps.verify_ffmpeg.outcome == 'failure' || steps.install_python.outcome == 'failure') }}
         env:
           JOB_ID: ${{ github.event.client_payload.job.id }}
           CONTROL_URL: ${{ secrets.CONTROL_URL }}

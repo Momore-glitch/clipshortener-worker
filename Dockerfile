@@ -28,7 +28,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir --prefer-binary -r requirements.txt
 
-COPY app.py .
+COPY app.py highlight_context.py .
 
 EXPOSE 10000
 CMD ["sh", "-c", "exec python -m uvicorn app:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
