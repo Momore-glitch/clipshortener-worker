@@ -21,11 +21,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Confirm repository token is configured
+        env:
+          REPO_TOKEN: ${{ secrets.MICMOMENT_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REPO_TOKEN" ]; then
+            echo "::error::Repository secret MICMOMENT_REPO_TOKEN is missing. Add the fine-grained token to this repository's Actions secrets."
+            exit 1
+          fi
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.MICMOMENT_REPO_TOKEN }}
+          persist-credentials: true
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -160,7 +171,7 @@ jobs:
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
       - name: Open review pull request
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MICMOMENT_REPO_TOKEN }}
           BRANCH: ${{ steps.branch.outputs.branch }}
         run: |
           set -euo pipefail
