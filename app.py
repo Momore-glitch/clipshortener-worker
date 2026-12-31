@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from highlight_context import expand_media_highlight_context
+
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
@@ -985,6 +987,7 @@ def _caption_segments(video: Path, language: str, clip_start: float = 0.0, clip_
     if clip_end is not None and clip_end > clip_start + 0.05:
         kwargs["clip_timestamps"] = [float(clip_start), float(clip_end)]
 
+    transcription_started = time.perf_counter()
     try:
         segments, transcription_info = whisper_model.transcribe(str(video), **kwargs)
     except TypeError:
@@ -1011,6 +1014,18 @@ def _caption_segments(video: Path, language: str, clip_start: float = 0.0, clip_
         if isinstance(no_speech_prob, (int, float)):
             no_speech_probs.append(float(no_speech_prob))
 
+    transcription_seconds = time.perf_counter() - transcription_started
+    requested_window_seconds = (
+        max(0.0, float(clip_end) - float(clip_start))
+        if clip_end is not None
+        else None
+    )
+    transcription_realtime_factor = (
+        transcription_seconds / requested_window_seconds
+        if requested_window_seconds and requested_window_seconds > 0
+        else None
+    )
+
     if not out:
         raise RuntimeError("No speech was detected for automatic captions.")
 
@@ -1020,7 +1035,8 @@ def _caption_segments(video: Path, language: str, clip_start: float = 0.0, clip_
     mean_no_speech = sum(no_speech_probs) / len(no_speech_probs) if no_speech_probs else None
     log.info(
         "CAPTION_TRANSCRIPTION model=%s requested_language=%s detected_language=%s "
-        "language_probability=%s segments=%d mean_logprob=%s mean_no_speech_probability=%s",
+        "language_probability=%s segments=%d mean_logprob=%s mean_no_speech_probability=%s "
+        "elapsed_seconds=%.2f window_seconds=%s realtime_factor=%s",
         model_name,
         requested_language or "auto",
         detected_language,
@@ -1028,6 +1044,9 @@ def _caption_segments(video: Path, language: str, clip_start: float = 0.0, clip_
         len(out),
         f"{mean_logprob:.3f}" if mean_logprob is not None else "unavailable",
         f"{mean_no_speech:.3f}" if mean_no_speech is not None else "unavailable",
+        transcription_seconds,
+        f"{requested_window_seconds:.2f}" if requested_window_seconds is not None else "unknown",
+        f"{transcription_realtime_factor:.3f}" if transcription_realtime_factor is not None else "unknown",
     )
     return out
 
@@ -1712,7 +1731,21 @@ def _select_media_only_highlights(
         if len(selected) >= requested_count:
             break
     selected.sort(key=lambda item: item["start"])
-    return selected
+    contextual = expand_media_highlight_context(
+        selected,
+        section_start=section_start,
+        section_end=section_end,
+        max_clip_duration=max_clip_duration,
+        target_context_seconds=60.0,
+        limit=requested_count,
+    )
+    log.info(
+        "HIGHLIGHT_CONTEXT_EXPANSION selected=%d target_seconds=60 max_seconds=%.2f durations=%s",
+        len(contextual),
+        float(max_clip_duration),
+        [round(float(item["duration"]), 2) for item in contextual],
+    )
+    return contextual
 
 
 def _score_highlight_candidate(
