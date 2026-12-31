@@ -1,0 +1,36 @@
+name: Import MicMoment Highlight Beta patch
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - micmoment-highlight-fix.zip
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: micmoment-highlight-fix-import
+  cancel-in-progress: false
+
+jobs:
+  validate-and-propose:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify and safely extract the patch package
+        id: extract
+        env:
+          EXPECTED_SHA256: 0a864073e39707f3f2d62a6c306ffa7dff8f58144e7fc590b47e14e35d1dd17b
+        run: |
