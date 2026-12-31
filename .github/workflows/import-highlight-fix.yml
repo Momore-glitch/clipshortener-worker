@@ -34,3 +34,160 @@ jobs:
         env:
           EXPECTED_SHA256: 0a864073e39707f3f2d62a6c306ffa7dff8f58144e7fc590b47e14e35d1dd17b
         run: |
+          set -euo pipefail
+          test -f micmoment-highlight-fix.zip
+          printf '%s  %s\n' "$EXPECTED_SHA256" "micmoment-highlight-fix.zip" | sha256sum --check -
+          python - <<'PY'
+          import os
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path("micmoment-highlight-fix.zip")
+          root_name = "MICMOMENT_HIGHLIGHT_FIX_2026-12-31"
+          expected = {
+              f"{root_name}/BASELINE.txt",
+              f"{root_name}/README.md",
+              f"{root_name}/SHA256SUMS.txt",
+              f"{root_name}/patch/apply_patch.py",
+              f"{root_name}/highlight_context.py",
+              f"{root_name}/tests/test_highlight_context.py",
+              f"{root_name}/verification/test_patch_application.py",
+          }
+          target = Path(os.environ["RUNNER_TEMP"]) / "micmoment-highlight-fix"
+          target.mkdir(parents=True, exist_ok=True)
+
+          with zipfile.ZipFile(archive) as bundle:
+              files = [item for item in bundle.infolist() if not item.is_dir()]
+              actual = {item.filename for item in files}
+              if actual != expected:
+                  raise SystemExit(
+                      "Patch package manifest mismatch. "
+                      f"Missing={sorted(expected - actual)} "
+                      f"Unexpected={sorted(actual - expected)}"
+                  )
+              for item in files:
+                  name = PurePosixPath(item.filename)
+                  mode = item.external_attr >> 16
+                  if name.is_absolute() or ".." in name.parts or stat.S_ISLNK(mode):
+                      raise SystemExit(f"Unsafe ZIP entry: {item.filename}")
+              bundle.extractall(target)
+
+          kit = target / root_name
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"kit_dir={kit}\n")
+          print("PATCH_ARCHIVE_MANIFEST=PASS")
+          print("PATCH_ARCHIVE_PATH_VALIDATION=PASS")
+          PY
+      - name: Verify package checksums and exact source baseline
+        env:
+          KIT_DIR: ${{ steps.extract.outputs.kit_dir }}
+        run: |
+          set -euo pipefail
+          cd "$KIT_DIR"
+          sha256sum --check SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          python - <<'PY'
+          import subprocess
+          expected = {
+              "app.py": "d9d40d9ebf11e7290a5a3e22656f5304fee0d15e",
+              ".github/workflows/process.yml": "c7235c396f522bf480ee098b5144d78bed6d4694",
+              "Dockerfile": "b3678f4dc78a28751b51a9c6dbc1e640011522cb",
+          }
+          for path, wanted in expected.items():
+              actual = subprocess.check_output(
+                  ["git", "rev-parse", f"HEAD:{path}"], text=True
+              ).strip()
+              if actual != wanted:
+                  raise SystemExit(
+                      f"Baseline mismatch for {path}: expected {wanted}, found {actual}."
+                  )
+              print(f"BASELINE_OK {path} {actual}")
+          PY
+      - name: Apply guarded source changes
+        env:
+          KIT_DIR: ${{ steps.extract.outputs.kit_dir }}
+        run: |
+          set -euo pipefail
+          python "$KIT_DIR/patch/apply_patch.py" .
+          cp "$KIT_DIR/highlight_context.py" highlight_context.py
+          mkdir -p tests
+          cp "$KIT_DIR/tests/test_highlight_context.py" tests/test_highlight_context.py
+      - name: Compile and run regression checks
+        env:
+          KIT_DIR: ${{ steps.extract.outputs.kit_dir }}
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s "$KIT_DIR/verification" -v
+          python -m py_compile app.py highlight_context.py tests/test_highlight_context.py
+          python -m unittest discover -s tests -v
+          git diff --check
+          echo "MICMOMENT_HIGHLIGHT_PATCH_TESTS=PASS" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify exact patch scope and prepare review branch
+        id: branch
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import subprocess
+          expected = {
+              "app.py",
+              "highlight_context.py",
+              "tests/test_highlight_context.py",
+              ".github/workflows/process.yml",
+              "Dockerfile",
+          }
+          status = subprocess.check_output(
+              ["git", "status", "--porcelain", "--untracked-files=all"], text=True
+          ).splitlines()
+          changed = {line[3:] for line in status if len(line) >= 4}
+          if changed != expected:
+              raise SystemExit(
+                  f"Unexpected patch scope. Expected={sorted(expected)} Found={sorted(changed)}"
+              )
+          print("PATCH_SCOPE=PASS")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="automation/micmoment-highlight-fix-${GITHUB_RUN_ID}"
+          git switch -c "$BRANCH"
+          git add app.py highlight_context.py tests/test_highlight_context.py .github/workflows/process.yml Dockerfile
+          git diff --cached --check
+          git commit -m "Improve Highlight Beta context and processor startup"
+          git push --set-upstream origin "$BRANCH"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+      - name: Open review pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.branch }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/pr-body.md" <<'EOF'
+          ## MicMoment Highlight Beta and processing reliability
+
+          ### What changes
+          - Expands short audio/visual activity anchors to a 60-second contextual clip target while preserving the event, respecting the selected maximum and source boundaries, and de-duplicating overlapping clips.
+          - Adds elapsed transcription time and real-time factor to processor logs so slow recognition is measurable.
+          - Replaces apt package-index refresh/install with a pinned, cache-aware FFmpeg setup action using the 6.1 release family.
+          - Updates the Render Docker image to include the new helper module, avoiding a production import failure.
+          - Adds eight contextual-highlight regression tests and two guarded patch-application tests.
+
+          ### Validation
+          - Exact source baseline and package checksums verified.
+          - Python compilation passed.
+          - Highlight-context regression tests passed.
+          - The same tests run again on the pull request.
+
+          ### Not yet proven
+          - The first FFmpeg cache miss and subsequent cache-hit timing have not been measured in the live repository.
+          - Real video highlight quality and production turnaround still require an approved test after merge/deployment.
+          - This patch does not establish the 30 GB / 15-minute service target.
+
+          Review the diff before merging. This automation does not merge or deploy.
+          EOF
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BRANCH" \
+            --title "Improve Highlight Beta context and processor startup" \
+            --body-file "$RUNNER_TEMP/pr-body.md"
+          echo "Review pull request opened." >> "$GITHUB_STEP_SUMMARY"
